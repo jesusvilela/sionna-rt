@@ -74,3 +74,164 @@ jobs:
       - name: Native UTD and Fresnel regression tests
         run: |
           python -m pytest -q --cpu test/unit/test_utils.py -k 'utd or fresnel_integral'
+
+      - name: Matched existing utility and diffraction regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_file=src/sionna/rt/utils/electromagnetics.py
+          test_file=test/unit/test_utils.py
+          cp "$source_file" "$RUNNER_TEMP/utd_candidate.py"
+          cp "$test_file" "$RUNNER_TEMP/utd_candidate_tests.py"
+          restore() {
+            cp "$RUNNER_TEMP/utd_candidate.py" "$source_file"
+            cp "$RUNNER_TEMP/utd_candidate_tests.py" "$test_file"
+          }
+          trap restore EXIT
+          git show cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc:"$source_file" > "$source_file"
+          git show cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc:"$test_file" > "$test_file"
+          targets=(
+            test/unit/test_utils.py
+            test/unit/test_paths_cir.py::test_diffraction_depends_on_scattering_coefficient
+            test/unit/test_paths_cir.py::test_diffraction_incident_term_survives_at_s1
+            test/unit/test_paths_cir.py::test_diffraction_reflection_term_scales_as_sqrt_1_minus_s2
+            test/unit/test_paths_cir.py::test_diffraction_matrix_face_normal_incidence_is_finite
+            test/unit/test_paths_cir.py::test_diffraction_matrix_shadow_boundary_is_finite_and_nonzero
+            test/unit/test_radio_maps.py::test_samples_per_tx_wedge
+            test/unit/test_radio_maps.py::test_multitransmitter_diffraction_map_normalization
+            test/unit/test_radio_maps.py::test_diffraction_shadow_region_angular_weight
+            test/unit/test_radio_maps.py::test_diffraction_integration_weight_matches_finite_difference
+            test/unit/test_radio_maps.py::test_mesh_radio_map_diffraction_multiple_intersections
+          )
+          echo '=== BASELINE: common existing tests ==='
+          baseline=0
+          python -m pytest -q --cpu "${targets[@]}" || baseline=$?
+          cp "$RUNNER_TEMP/utd_candidate.py" "$source_file"
+          echo '=== CANDIDATE: exact same existing tests ==='
+          candidate=0
+          python -m pytest -q --cpu "${targets[@]}" || candidate=$?
+          restore
+          echo "COMMON_TEST_EXIT baseline=$baseline candidate=$candidate"
+          test "$baseline" = 0 && test "$candidate" = 0
+      - name: Paired native primitive timing and composed diffraction gradient
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$PWD/src"
+          cat > "$RUNNER_TEMP/utd_benchmark.py" <<'PY'
+          import ast
+          import os
+          import platform
+          import subprocess
+          import time
+          import numpy as np
+          import scipy.special as sc
+          import mitsuba as mi
+          import drjit as dr
+
+          mi.set_variant("llvm_ad_mono_polarized")
+          import sionna.rt.utils.electromagnetics as em
+
+          print("ENV", platform.platform(), platform.processor(),
+                "cpus", os.cpu_count(), "Mitsuba", mi.__version__,
+                "Dr.Jit", dr.__version__)
+          print(subprocess.check_output(["lscpu"], text=True))
+          upstream = subprocess.check_output(
+              ["git", "show", "cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc:"
+               "src/sionna/rt/utils/electromagnetics.py"], text=True)
+          original = next(n for n in ast.parse(upstream).body
+                          if isinstance(n, ast.FunctionDef) and n.name == "f_utd")
+          scope = dict(vars(em))
+          exec(compile(ast.Module(body=[original], type_ignores=[]),
+                       "upstream_f_utd", "exec"), scope)
+          baseline, candidate = scope["f_utd"], em.f_utd
+
+          # Diagnose the partial derivative of the actual composed helper
+          # at fixed psi, n, kL, away from its pole regularization.
+          # It should equal cot(psi) F'(x). Diagnostic, not a pass gate.
+          xs = np.array([32., 100., 512., 1024., 1e4, 1e6, 1e8],
+                        dtype=np.float32)
+          xd = xs.astype(np.float64)
+          nodes, weights = sc.roots_laguerre(96)
+          u = 1. - 1j * nodes[None, :] / xd[:, None]
+          psi = np.float32(.4)
+          cot = 1. / np.tan(np.float64(psi))
+          ref = cot * np.sum(weights[None, :] * u**(-.5), axis=1)
+          ref_grad = cot * (-.5j / xd**2) * np.sum(
+              weights[None, :] * nodes[None, :] * u**(-1.5), axis=1)
+          try:
+              for name, fn in (("baseline", baseline), ("candidate", candidate)):
+                  em.f_utd = fn
+                  x = mi.Float(xs)
+                  dr.enable_grad(x)
+                  kl = mi.Float(xs / (2 * np.sin(1.5 * float(psi))**2))
+                  y = em.cot_times_f_utd(mi.Float(psi), x, mi.Float(1.5), kl)
+                  dr.forward(x)
+                  got = y.numpy()
+                  grad = dr.grad(y).numpy()
+                  for v, val, dg, a, b in zip(xd, got, grad, ref, ref_grad):
+                      print(f"COMPOSED {name} x={v:g} value_rel={abs(val-a)/abs(a):.9e} "
+                            f"grad_rel={abs(dg-b)/abs(b):.9e} "
+                            f"grad={dg!s} reference={b!s}")
+          finally:
+              em.f_utd = candidate
+
+          def measure(fn, data, mode):
+              x = mi.Float(data)
+              if mode != "primal":
+                  dr.enable_grad(x)
+              dr.eval(x)
+              dr.sync_thread()
+              t0 = time.perf_counter_ns()
+              y = fn(x)
+              if mode == "forward":
+                  dr.forward(x)
+                  dr.eval(y, dr.grad(y))
+              elif mode == "reverse":
+                  dr.backward(dr.sum(y.real + .5*y.imag))
+                  dr.eval(y, dr.grad(x))
+              else:
+                  dr.eval(y)
+              dr.sync_thread()
+              return (time.perf_counter_ns() - t0) * 1e-6
+
+          # Equal evaluated inputs, dtype, device, and sample counts.
+          # Warm both versions, then alternate measurement order per pair.
+          # The metric includes tracing/dispatch and synchronized evaluation,
+          # not only kernel time; no wall-clock performance claim for CUDA.
+          rng = np.random.default_rng(20261207)
+          for size in (65536, 262144):
+              small = np.exp(rng.uniform(np.log(.01), np.log(31.99), size)).astype(np.float32)
+              large = np.exp(rng.uniform(np.log(32.), np.log(4096.), size)).astype(np.float32)
+              mixed = small.copy()
+              mixed[::2] = large[::2]
+              for distribution, data in (("small", small), ("mixed", mixed), ("large", large)):
+                  for mode in ("primal", "forward", "reverse"):
+                      for fn in (baseline, candidate, candidate, baseline):
+                          measure(fn, data, mode)
+                      pairs = []
+                      for repeat in range(10):
+                          if repeat % 2:
+                              c = measure(candidate, data, mode)
+                              b = measure(baseline, data, mode)
+                          else:
+                              b = measure(baseline, data, mode)
+                              c = measure(candidate, data, mode)
+                          pairs.append((b, c))
+                      pairs = np.asarray(pairs)
+                      ratios = pairs[:, 1] / pairs[:, 0]
+                      p10, median, p90 = np.percentile(ratios, [10, 50, 90])
+                      print(f"TIMING size={size} distribution={distribution} mode={mode} "
+                            f"baseline_ms={np.median(pairs[:,0]):.6f} "
+                            f"candidate_ms={np.median(pairs[:,1]):.6f} "
+                            f"ratio_p10={p10:.4f} ratio_median={median:.4f} ratio_p90={p90:.4f}")
+                      print("PAIRS_MS", pairs.tolist())
+                      if size == 262144 and distribution == "mixed" and median > 1.25 and p10 > 1.10:
+                          print(f"PERFORMANCE_REMAINDER mode={mode} stable_overhead_flagged")
+          PY
+          python "$RUNNER_TEMP/utd_benchmark.py"
+      - name: Check minimal candidate diff
+        if: always()
+        run: |
+          git diff --check cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc -- src/sionna/rt/utils/electromagnetics.py test/unit/test_utils.py
