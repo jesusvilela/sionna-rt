@@ -1,0 +1,111 @@
+name: UTD end-to-end native validation
+on:
+  push:
+    branches:
+      - validation/utd-end-to-end-2026-12-07
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  llvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native test and lint dependencies
+        run: |
+          python -m pip install -e '.[test,dev]'
+          python -m pip freeze
+      - name: Jones matrix oracle and real path solver comparison
+        run: |
+          PYTHONPATH="$PWD/src" python validation/utd_native_probe.py --backend llvm
+      - name: Matched broader regression suites
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_file=src/sionna/rt/utils/electromagnetics.py
+          test_file=test/unit/test_utils.py
+          cp "$source_file" "$RUNNER_TEMP/candidate_em.py"
+          cp "$test_file" "$RUNNER_TEMP/candidate_tests.py"
+          restore() {
+            cp "$RUNNER_TEMP/candidate_em.py" "$source_file"
+            cp "$RUNNER_TEMP/candidate_tests.py" "$test_file"
+          }
+          trap restore EXIT
+          targets=(
+            "$test_file"
+            test/unit/test_path_solver.py
+            test/unit/test_paths_cir.py
+            test/unit/test_radio_maps.py::test_samples_per_tx_wedge
+            test/unit/test_radio_maps.py::test_multitransmitter_diffraction_map_normalization
+            test/unit/test_radio_maps.py::test_diffraction_shadow_region_angular_weight
+            test/unit/test_radio_maps.py::test_diffraction_integration_weight_matches_finite_difference
+            test/unit/test_radio_maps.py::test_mesh_radio_map_diffraction_multiple_intersections
+          )
+          git show cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc:"$source_file" > "$source_file"
+          git show cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc:"$test_file" > "$test_file"
+          echo '=== UPSTREAM ==='
+          baseline=0
+          python -m pytest -q --cpu "${targets[@]}" || baseline=$?
+          cp "$RUNNER_TEMP/candidate_em.py" "$source_file"
+          echo '=== COMPOSED CANDIDATE: exact same common tests ==='
+          candidate=0
+          python -m pytest -q --cpu "${targets[@]}" || candidate=$?
+          restore
+          echo '=== COMPLETE CANDIDATE UTILITY TEST MODULE ==='
+          new=0
+          python -m pytest -q --cpu "$test_file" || new=$?
+          echo "REGRESSION_EXIT upstream=$baseline candidate=$candidate utilities=$new"
+          test "$baseline" = 0 && test "$candidate" = 0 && test "$new" = 0
+      - name: Differential Pylint and whitespace checks
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_file=src/sionna/rt/utils/electromagnetics.py
+          test_file=test/unit/test_utils.py
+          cp "$source_file" "$RUNNER_TEMP/lint_candidate_em.py"
+          cp "$test_file" "$RUNNER_TEMP/lint_candidate_tests.py"
+          restore() {
+            cp "$RUNNER_TEMP/lint_candidate_em.py" "$source_file"
+            cp "$RUNNER_TEMP/lint_candidate_tests.py" "$test_file"
+          }
+          trap restore EXIT
+          python -m pylint --version
+          for revision in upstream candidate; do
+            if [ "$revision" = upstream ]; then
+              git show cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc:"$source_file" > "$source_file"
+              git show cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc:"$test_file" > "$test_file"
+            else
+              restore
+            fi
+            rc=0
+            python -m pylint --rcfile=pylintrc --jobs=1 --output-format=json --score=n "$source_file" "$test_file" > "$RUNNER_TEMP/lint-$revision.json" || rc=$?
+            test $((rc & 32)) = 0
+            echo "LINT_EXIT $revision=$rc"
+          done
+          restore
+          python - <<'PY'
+          import collections
+          import json
+          import os
+          def load(name):
+              with open(os.path.join(os.environ["RUNNER_TEMP"], f"lint-{name}.json")) as f:
+                  items = json.load(f)
+              return collections.Counter(
+                  (d["path"], d["obj"], d["symbol"], d["message"]) for d in items)
+          old, new = load("upstream"), load("candidate")
+          extra = new - old
+          print("LINT_COUNTS upstream", sum(old.values()), "candidate", sum(new.values()))
+          for key, count in sorted(extra.items()):
+              print("LINT_NEW", count, key)
+          assert not extra, "New lint diagnostics"
+          PY
+          git diff --check cbdf02ec92f8cccf1a36a67abb9e9f00d401dedc -- "$source_file" "$test_file"
