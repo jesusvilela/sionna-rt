@@ -419,4 +419,12 @@ def cot_times_f_utd(
     at_pole = (abs_sin <= sin_eps) & (x_safe <= sin_eps)
     r = dr.select(at_pole, r_limit, sqrt_x * dr.rcp(sin_psi))
 
-    return cos_psi * r * g
+    # Away from the matched poles at large x, the sqrt(x) factors cancel
+    # algebraically. Their derivatives otherwise introduce cancellation
+    # of order 1/x when the desired partial derivative is of order 1/x**2.
+    # Preserve the regularized expression for all smaller arguments and
+    # keep the inactive direct branch finite at a cotangent pole.
+    large = x_safe >= 32.
+    sin_safe = dr.select(large, sin_psi, mi.Float(1.))
+    direct = cos_psi * dr.rcp(sin_safe) * f
+    return dr.select(large, direct, cos_psi * r * g)
