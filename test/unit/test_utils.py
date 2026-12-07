@@ -321,11 +321,13 @@ def test_f_utd_large_argument_gradient(mode, mixed):
     x = mi.Float(x_np)
     dr.enable_grad(x)
     y = f_utd(x)
-    actual = y.numpy()
     if mode == "forward":
+        # Traverse the AD graph before exporting the primal to NumPy.
         dr.forward(x)
+        actual = y.numpy()
         actual_grad = dr.grad(y).numpy()
     else:
+        actual = y.numpy()
         # Use separate graphs for the real and imaginary pullbacks.
         # Nonuniform signed weights also detect unintended lane coupling.
         weights = np.arange(1, x_np.size + 1, dtype=np.float32)
