@@ -292,6 +292,41 @@ def test_f_utd():
     assert max_abs_err < MAX_RSE
 
 
+
+def test_f_utd_large_argument_gradient():
+    """Compare AD with a non-oscillatory integral reference (issue #88)."""
+    x_np = np.array([32., 33., 64., 100., 512., 1024., 1e4, 1e6, 1e8])
+    nodes, weights = sc.roots_laguerre(96)
+    u = 1. - 1j * nodes[None, :] / x_np[:, None]
+    expected = np.sum(weights[None, :] * u**(-.5), axis=1)
+    expected_grad = (-.5j / x_np**2
+                     * np.sum(weights[None, :] * nodes[None, :]
+                              * u**(-1.5), axis=1))
+
+    x = mi.Float(x_np)
+    dr.enable_grad(x)
+    y = f_utd(x)
+    dr.forward(x)
+    actual = y.numpy()
+    actual_grad = (dr.grad(y.real).numpy()
+                   + 1j * dr.grad(y.imag).numpy())
+
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=0.)
+    assert np.all(np.isfinite(actual_grad))
+    np.testing.assert_allclose(actual_grad, expected_grad,
+                               rtol=2e-5, atol=0.)
+
+
+def test_f_utd_asymptotic_switch():
+    """Check values on both sides of the numerical regime boundary."""
+    x_np = np.array([31.99, 32., 32.01])
+    nodes, weights = sc.roots_laguerre(96)
+    u = 1. - 1j * nodes[None, :] / x_np[:, None]
+    expected = np.sum(weights[None, :] * u**(-.5), axis=1)
+    actual = f_utd(mi.Float(x_np)).numpy()
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=0.)
+
+
 def test_cot_times_f_utd_boundary_limit():
     """At a UTD pole the cot·F product matches the analytic finite limit."""
 
