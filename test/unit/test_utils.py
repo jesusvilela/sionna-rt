@@ -366,6 +366,95 @@ def test_f_utd_asymptotic_switch():
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=0.)
 
 
+
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+def test_cot_times_f_utd_large_argument_gradient(mode):
+    """Check the composed diffraction product, including mixed lanes."""
+    x_np = np.array([4., 31.99, 32., 32.01, 100., 512., 1024.,
+                     1e4, 1e6, 1e8], dtype=np.float32)
+    psi_np = np.array([.4, -.4, .4, -.4, .6, -.6, .7, -.7, .4, -.4],
+                      dtype=np.float32)
+    psi_ref = psi_np.astype(np.float64)
+    cot = 1. / np.tan(psi_ref)
+    value_ref, grad_ref = _utd_integral_reference(x_np.astype(np.float64))
+    expected = cot * value_ref
+    expected_grad = cot * grad_ref
+    kl = mi.Float(x_np / (2 * np.sin(1.5 * psi_ref)**2))
+    psi = mi.Float(psi_np)
+    x = mi.Float(x_np)
+    dr.enable_grad(x)
+    y = cot_times_f_utd(psi, x, mi.Float(1.5), kl)
+    if mode == "forward":
+        dr.forward(x)
+        actual_grad = dr.grad(y).numpy()
+        actual = y.numpy()
+    else:
+        weights = np.arange(1, x_np.size + 1, dtype=np.float32)
+        weights[::2] *= -1.
+        w = mi.Float(weights)
+        dr.backward(dr.sum(w * y.real))
+        grad_re = dr.grad(x).numpy() / weights
+        actual = y.numpy()
+        x = mi.Float(x_np)
+        dr.enable_grad(x)
+        y = cot_times_f_utd(psi, x, mi.Float(1.5), kl)
+        dr.backward(dr.sum(w * y.imag))
+        actual_grad = grad_re + 1j * dr.grad(x).numpy() / weights
+
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=0.)
+    assert np.all(np.isfinite(actual_grad))
+    large = x_np >= 32.
+    np.testing.assert_allclose(actual_grad[large], expected_grad[large],
+                               rtol=2e-5, atol=0.)
+    np.testing.assert_allclose(actual_grad[~large], expected_grad[~large],
+                               rtol=5e-3, atol=0.)
+
+
+@pytest.mark.parametrize("parameter", ["kl", "psi"])
+def test_cot_times_f_utd_large_argument_chain_rule(parameter):
+    """Differentiate the matched geometry x = 2*kL*sin(n*psi)**2."""
+    n = 1.5
+    psi_np = np.array([.4, -.6, .7, -.4], dtype=np.float32)
+    psi_ref = psi_np.astype(np.float64)
+    kl_np = np.array([512., 1024., 1e6, 1e8]) / (
+        2 * np.sin(n * psi_ref)**2)
+    kl_np = kl_np.astype(np.float32)
+    psi = mi.Float(psi_np)
+    kl = mi.Float(kl_np)
+    parameter_dr = kl if parameter == "kl" else psi
+    dr.enable_grad(parameter_dr)
+    x = 2. * kl * dr.square(dr.sin(n * psi))
+    y = cot_times_f_utd(psi, x, mi.Float(n), kl)
+    dr.forward(parameter_dr)
+    actual_grad = dr.grad(y).numpy()
+    value_ref, grad_ref = _utd_integral_reference(x.numpy().astype(np.float64))
+    cot = 1. / np.tan(psi_ref)
+    if parameter == "kl":
+        expected = cot * grad_ref * (2 * np.sin(n * psi_ref)**2)
+    else:
+        dx_dpsi = 2 * n * kl_np.astype(np.float64) * np.sin(2*n*psi_ref)
+        expected = -value_ref / np.sin(psi_ref)**2 + cot * grad_ref * dx_dpsi
+    np.testing.assert_allclose(actual_grad, expected, rtol=2e-5, atol=0.)
+
+
+def test_cot_times_f_utd_mixed_poles_and_large_arguments():
+    """Preserve both one-sided pole limits beside regular large-x lanes."""
+    psi_np = np.array([0., 1e-6, -1e-6, .4, -.4], dtype=np.float32)
+    kl_np = np.array([40., 40., 40., 1e4, 1e4], dtype=np.float32)
+    psi = mi.Float(psi_np)
+    kl = mi.Float(kl_np)
+    n = 1.5
+    x = 2. * kl * dr.square(dr.sin(n * psi))
+    actual = cot_times_f_utd(psi, x, mi.Float(n), kl).numpy()
+    expected_pole = n * np.sqrt(2 * np.pi * 40.) * np.exp(1j*np.pi/4)
+    np.testing.assert_allclose(actual[:3],
+                               expected_pole*np.array([1., 1., -1.]),
+                               rtol=1e-3, atol=0.)
+    reference, _ = _utd_integral_reference(x.numpy()[3:].astype(np.float64))
+    expected_large = reference / np.tan(psi_np[3:].astype(np.float64))
+    np.testing.assert_allclose(actual[3:], expected_large, rtol=2e-6, atol=0.)
+
+
 def test_cot_times_f_utd_boundary_limit():
     """At a UTD pole the cot·F product matches the analytic finite limit."""
 
