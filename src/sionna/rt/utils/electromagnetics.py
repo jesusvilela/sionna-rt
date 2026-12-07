@@ -341,12 +341,28 @@ def f_utd(x: mi.Float) -> mi.Complex2f:
     .. figure:: ../figures/f_utd.png
 
     """
-    f = mi.Complex2f(1,1)
-    f -= mi.Complex2f(0,2)*dr.conj(fresnel(x))
-    f *= dr.sqrt(dr.pi*x/2)
-    f *= dr.exp(mi.Complex2f(0,x))
+    # For large x the Fresnel reconstruction cancels oscillatory terms,
+    # including in its derivative. Use the inverse-power expansion instead
+    # (see NVlabs/sionna-rt#88). Keep both branches' inputs in their valid
+    # numerical regimes, since select evaluates both branches.
+    large = x >= 32.
+    x_small = dr.select(large, mi.Float(32.), x)
+    x_large = dr.select(large, x, mi.Float(32.))
 
-    return f
+    f = mi.Complex2f(1,1)
+    f -= mi.Complex2f(0,2)*dr.conj(fresnel(x_small))
+    f *= dr.sqrt(dr.pi*x_small/2)
+    f *= dr.exp(mi.Complex2f(0,x_small))
+
+    # F(x) ~ sum_{n>=0} (1/2)_n (i/x)^n.
+    # Through n=8 the exact-arithmetic absolute truncation error is
+    # bounded by (1/2)_9 / x**9 for real x > 0.
+    r = dr.rcp(x_large)
+    q = dr.square(r)
+    re = 1. + q*(-.75 + q*(6.5625 + q*(-162.421875 + q*7918.06640625)))
+    im = r*(.5 + q*(-1.875 + q*(29.53125 - q*1055.7421875)))
+
+    return dr.select(large, mi.Complex2f(re, im), f)
 
 def cot_times_f_utd(
         psi: mi.Float,
