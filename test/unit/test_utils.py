@@ -293,36 +293,73 @@ def test_f_utd():
 
 
 
-def test_f_utd_large_argument_gradient():
-    """Compare AD with a non-oscillatory integral reference (issue #88)."""
-    x_np = np.array([32., 33., 64., 100., 512., 1024., 1e4, 1e6, 1e8])
+def _utd_integral_reference(x):
+    """Float64 non-oscillatory reference for F and dF/dx, x > 0."""
     nodes, weights = sc.roots_laguerre(96)
-    u = 1. - 1j * nodes[None, :] / x_np[:, None]
-    expected = np.sum(weights[None, :] * u**(-.5), axis=1)
-    expected_grad = (-.5j / x_np**2
-                     * np.sum(weights[None, :] * nodes[None, :]
-                              * u**(-1.5), axis=1))
+    u = 1. - 1j * nodes[None, :] / x[:, None]
+    value = np.sum(weights[None, :] * u**(-.5), axis=1)
+    grad = (-.5j / x**2
+            * np.sum(weights[None, :] * nodes[None, :]
+                     * u**(-1.5), axis=1))
+    return value, grad
+
+
+@pytest.mark.parametrize("mode", ["forward", "reverse"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_f_utd_large_argument_gradient(mode, mixed):
+    """Check AD in large and mixed argument batches (issue #88)."""
+    x_np = np.array([32., 33., 64., 100., 512., 1024., 1e4, 1e6, 1e8],
+                    dtype=np.float32)
+    if mixed:
+        # Exercise both select branches in a single wavefront, with
+        # duplicated and interleaved large and moderate arguments.
+        x_np = np.array([512., 4., 32., 8., 1e8, 31.99, 32.01,
+                         16., 512., 1024.], dtype=np.float32)
+    # The reference must use exactly the representable input to Mitsuba.
+    expected, expected_grad = _utd_integral_reference(x_np.astype(np.float64))
 
     x = mi.Float(x_np)
     dr.enable_grad(x)
     y = f_utd(x)
-    dr.forward(x)
     actual = y.numpy()
-    actual_grad = (dr.grad(y.real).numpy()
-                   + 1j * dr.grad(y.imag).numpy())
+    if mode == "forward":
+        dr.forward(x)
+        actual_grad = dr.grad(y).numpy()
+    else:
+        # Use separate graphs for the real and imaginary pullbacks.
+        # Nonuniform signed weights also detect unintended lane coupling.
+        weights = np.arange(1, x_np.size + 1, dtype=np.float32)
+        weights[::2] *= -1.
+        w = mi.Float(weights)
+        dr.backward(dr.sum(w * y.real))
+        grad_re = dr.grad(x).numpy() / weights
+
+        x = mi.Float(x_np)
+        dr.enable_grad(x)
+        y = f_utd(x)
+        dr.backward(dr.sum(w * y.imag))
+        grad_im = dr.grad(x).numpy() / weights
+        actual_grad = grad_re + 1j * grad_im
 
     np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=0.)
     assert np.all(np.isfinite(actual_grad))
-    np.testing.assert_allclose(actual_grad, expected_grad,
+    large = x_np >= 32.
+    np.testing.assert_allclose(actual_grad[large], expected_grad[large],
                                rtol=2e-5, atol=0.)
+    if mixed:
+        # The unchanged moderate-argument implementation is not claimed
+        # to have the same accuracy as the asymptotic branch.
+        np.testing.assert_allclose(actual_grad[~large], expected_grad[~large],
+                                   rtol=5e-3, atol=0.)
 
 
 def test_f_utd_asymptotic_switch():
-    """Check values on both sides of the numerical regime boundary."""
-    x_np = np.array([31.99, 32., 32.01])
-    nodes, weights = sc.roots_laguerre(96)
-    u = 1. - 1j * nodes[None, :] / x_np[:, None]
-    expected = np.sum(weights[None, :] * u**(-.5), axis=1)
+    """Check values immediately on both sides of the regime boundary."""
+    switch = np.float32(32.)
+    x_np = np.array([31.99, np.nextafter(switch, np.float32(-np.inf)),
+                     switch, np.nextafter(switch, np.float32(np.inf)), 32.01],
+                    dtype=np.float32)
+    expected, _ = _utd_integral_reference(x_np.astype(np.float64))
     actual = f_utd(mi.Float(x_np)).numpy()
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=0.)
 
